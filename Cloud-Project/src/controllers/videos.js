@@ -3,9 +3,12 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const fsp = require('fs/promises');
-const { spawn } = require('child_process');
 const crypto = require('crypto');
 const { getAsync, setAsync, delAsync } = require('../cache/memcached'); // ADD
+const { SQSClient, SendMessageCommand } = require("@aws-sdk/client-sqs");
+
+const sqs = new SQSClient({ region: process.env.AWS_REGION });
+const QUEUE_URL = process.env.SQS_QUEUE_URL;
 
 const { uploadFile, getSignedUrlForS3Url, parseS3Url, s3, getPresignedPutUrl } = require('../aws/s3');
 
@@ -23,124 +26,48 @@ const model = useDynamo
 const { createJob, updateJobDone, updateJobError, getJob, getOwner, listJobs } = model;
 
 
+
 exports.analyzeVideo = async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No video found' });
-    }
+    if (!req.file) return res.status(400).json({ error: 'No video found' });
 
     const id = Date.now().toString();
 
-    // Last opp originalvideo til S3
+    // upload original to S3
     const videoKey = `videos/${id}/${req.file.originalname || 'upload.mp4'}`;
     await uploadFile(videoKey, req.file.buffer, req.file.mimetype || 'video/mp4');
 
-    // Midlertidige paths til Python
-    const tmpJobDir = path.join(os.tmpdir(), `job-${id}`);
-    const tmpInputPath = path.join(tmpJobDir, 'input.mp4');
-    const tmpFramesDir = path.join(tmpJobDir, 'frames');
-    const tmpMetadataPath = path.join(tmpJobDir, 'metadata.json');
-
-    await fsp.mkdir(tmpFramesDir, { recursive: true });
-    await fsp.writeFile(tmpInputPath, req.file.buffer);
-
-    // Registrer jobben
+    // register job in DB
     await createJob({
       id,
       filename: req.file.originalname,
       inputPath: `s3://${process.env.S3_BUCKET}/${videoKey}`,
       outputPath: `s3://${process.env.S3_BUCKET}/${videoKey}`,
       metadataPath: `s3://${process.env.S3_BUCKET}/metadata/${id}.json`,
-      owner: req.user.username,
-    });
+      owner: req.user?.username || process.env.QUT_USERNAME,    });
 
-    // Kjør Python-script
-    const PYTHON = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-    const scriptPath = path.join(process.cwd(), 'scripts', 'carCounting.py');
+    // enqueue for Worker via SQS
+    const payload = {
+      id,
+      bucket: process.env.S3_BUCKET,
+      key: videoKey,
+      framesPrefix: `frames/${id}/`,
+      metaKey: `metadata/${id}.json`,
+      owner: req.user?.username || process.env.QUT_USERNAME
+    };
 
-    const pythonFile = spawn(
-      PYTHON,
-      [scriptPath, '--input', tmpInputPath, '--meta', tmpMetadataPath, '--frames-dir', tmpFramesDir],
-      { cwd: process.cwd() }
-    );
-
-    // Logg utdata fra Python
-    [{ from: pythonFile.stdout, to: process.stdout }, { from: pythonFile.stderr, to: process.stderr }]
-      .forEach(({ from, to }) => {
-        from.on('data', (data) => to.write(data));
-      });
-
-    // Ferdig-signal fra Python
-    pythonFile.on('close', async (code) => {
-      try {
-        if (code !== 0) {
-          await updateJobError({ id, message: `analysis failed errorcode: ${code}`, qutUsername });
-          return;
-        }
-
-        // Les metadata
-        let meta = {};
-        try {
-          const buf = await fsp.readFile(tmpMetadataPath, 'utf8');
-          meta = JSON.parse(buf);
-        } catch {
-          meta = {};
-        }
-
-        // Last opp snapshots
-        let s3ImageKeys = [];
-        try {
-          const files = await fsp.readdir(tmpFramesDir);
-          for (const fname of files) {
-            const abs = path.join(tmpFramesDir, fname);
-            const body = await fsp.readFile(abs);
-            const key = `frames/${id}/${fname}`;
-            await uploadFile(key, body, 'image/jpeg');
-            s3ImageKeys.push(key);
-          }
-        } catch {
-          s3ImageKeys = [];
-        }
-
-        // Oppdater metadata med S3-paths
-        const safeCount = Number.isFinite(meta.count)
-          ? meta.count
-          : (meta.by_class ? Object.values(meta.by_class).reduce((a, b) => a + (b | 0), 0) : null);
-
-        const s3Meta = {
-          ...meta,
-          jobId: id,
-          video: `s3://${process.env.S3_BUCKET}/${videoKey}`,
-          images: s3ImageKeys.map(k => `s3://${process.env.S3_BUCKET}/${k}`),
-        };
-
-        const metaKey = `metadata/${id}.json`;
-        await uploadFile(metaKey, Buffer.from(JSON.stringify(s3Meta, null, 2), 'utf8'), 'application/json');
-
-        await updateJobDone({ id, count: safeCount ?? null, qutUsername });
-        try {
-          await delAsync(`job:${id}`);    
-          await delAsync(`images:${id}`);  
-  
-        } catch (e) {
-          console.warn('cache invalidation failed', e?.message || e);
-        }
-
-        // Rydd opp temp
-        try { await fsp.rm(tmpJobDir, { recursive: true, force: true }); } catch {}
-      } catch (e) {
-        console.error('Post-processing failed:', e);
-        await updateJobError({ id, message: 'post-processing failed', qutUsername });
-      }
-    });
+    await sqs.send(new SendMessageCommand({
+      QueueUrl: QUEUE_URL,
+      MessageBody: JSON.stringify(payload),
+    }));
 
     return res.status(202).json({ jobId: id, status: 'running' });
-
   } catch (err) {
     console.error('analyzeVideo error:', err);
     return res.status(500).json({ error: 'internal error in analyzeVideo' });
   }
 };
+
 
 exports.presignUpload = async (req, res) => {
   try {
@@ -189,83 +116,33 @@ exports.analyzeFromS3 = async (req, res) => {
     const resp = await s3.send(cmd);
     await streamToFile(resp.Body, tmpInputPath);
 
-    // registrer jobben (samme felt som analyzeVideo)
-    await createJob({
-      id,
-      filename: path.basename(key),
-      inputPath: `s3://${bucket}/${key}`,
-      outputPath: `s3://${bucket}/${key}`,
-      metadataPath: `s3://${bucket}/metadata/${id}.json`,
-      owner: req.user?.username ?? qutUsername,
-      qutUsername,
-    });
+    // after validating `key` prefix & creating the DB job:
+  await createJob({
+    id,
+    filename: path.basename(key),
+    inputPath: `s3://${bucket}/${key}`,
+    outputPath: `s3://${bucket}/${key}`,
+    metadataPath: `s3://${bucket}/metadata/${id}.json`,
+    owner: req.user?.username ?? qutUsername,
+    qutUsername,
+  });
 
-    // kjør Python
-    const PYTHON = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-    const scriptPath = path.join(process.cwd(), 'scripts', 'carCounting.py');
+  const payload = {
+    id,
+    bucket,
+    key,
+    framesPrefix: `frames/${id}/`,
+    metaKey: `metadata/${id}.json`,
+    owner: req.user?.username || qutUsername,
+  };
 
-    const pythonFile = spawn(
-      PYTHON,
-      [scriptPath, '--input', tmpInputPath, '--meta', tmpMetadataPath, '--frames-dir', tmpFramesDir],
-      { cwd: process.cwd() }
-    );
+  await sqs.send(new SendMessageCommand({
+    QueueUrl: QUEUE_URL,
+    MessageBody: JSON.stringify(payload),
+  }));
 
-    [{ from: pythonFile.stdout, to: process.stdout }, { from: pythonFile.stderr, to: process.stderr }]
-      .forEach(({ from, to }) => from.on('data', (data) => to.write(data)));
+  return res.status(202).json({ jobId: id, status: 'running' });
 
-    pythonFile.on('close', async (code) => {
-      try {
-        if (code !== 0) {
-          await updateJobError({ id, message: `analysis failed errorcode: ${code}`, qutUsername });
-          return;
-        }
-
-        // metadata fra Python
-        let meta = {};
-        try { meta = JSON.parse(await fsp.readFile(tmpMetadataPath, 'utf8')); } catch {}
-
-        // last opp snapshots
-        let s3ImageKeys = [];
-        try {
-          const files = await fsp.readdir(tmpFramesDir);
-          for (const fname of files) {
-            const abs = path.join(tmpFramesDir, fname);
-            const body = await fsp.readFile(abs);
-            const frameKey = `frames/${id}/${fname}`;
-            await uploadFile(frameKey, body, 'image/jpeg');
-            s3ImageKeys.push(frameKey);
-          }
-        } catch {}
-
-        // lagre metadata til S3
-        const s3Meta = {
-          ...meta,
-          jobId: id,
-          video: `s3://${bucket}/${key}`,
-          images: s3ImageKeys.map(k => `s3://${bucket}/${k}`),
-        };
-        await uploadFile(`metadata/${id}.json`, Buffer.from(JSON.stringify(s3Meta, null, 2), 'utf8'), 'application/json');
-
-        const safeCount = Number.isFinite(meta.count)
-          ? meta.count
-          : (meta.by_class ? Object.values(meta.by_class).reduce((a,b)=> a + (b|0), 0) : null);
-
-        await updateJobDone({ id, count: safeCount ?? null, qutUsername });
-        try {
-          await delAsync(`job:${id}`);     
-          await delAsync(`images:${id}`);   
-          } catch (e) {
-            console.warn('cache invalidation failed', e?.message || e);
-          }
-
-        try { await fsp.rm(tmpJobDir, { recursive: true, force: true }); } catch {}
-      } catch (e) {
-        console.error('post-processing failed:', e);
-        await updateJobError({ id, message: 'post-processing failed', qutUsername });
-      }
-    });
-
-    return res.status(202).json({ jobId: id, status: 'running' });
   } catch (err) {
     console.error('analyzeFromS3 error:', err);
     return res.status(500).json({ error: "internal error in analyzeFromS3" });
